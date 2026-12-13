@@ -1,10 +1,13 @@
 # tuic script
 
-An one-click Tuic script based upon Misaka🍥 の tuic-script
+A one-click TUIC script based upon Misaka🍥 の tuic-script
 
 - EN translated
-- self-assign certification added
-- TLS certificate (PEM) will be shown after config for latest Xray users (with no certificate not allowed)
+- Self-signed (IPv4 + IPv6 SAN) / Bing / ACME / custom TLS certificate setup
+- TLS certificate (PEM) shown after config for Xray / client verification
+- Kernel QUIC/TCP optimization (`BBR + fq`, 16 MB `rmem_max` / `wmem_max`, MTU probing) via `/etc/sysctl.d/99-tuic-tuning.conf` (menu option `8` also optimizes existing TUIC V5 VPS setups in place)
+- TUIC V5 server tuning (`zero_rtt_handshake`, `dual_stack`, `udp_relay_ipv6`, 16 MB send/receive windows, tightened `max_idle_time` / `gc_interval` / `gc_lifetime` to prevent leaked UDP sockets)
+- Client configs & share URIs default to `native` UDP relay + 0-RTT and properly bracket dual-stack IPv6 addresses (`[ipv6]:port`)
 
 ## Deploy
 
