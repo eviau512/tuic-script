@@ -1,6 +1,7 @@
 #!/bin/bash
 
 export LANG=en_US.UTF-8
+export PATH="/usr/local/bin:$PATH"
 
 RED="\033[31m"
 GREEN="\033[32m"
@@ -673,6 +674,21 @@ inst_tuv5(){
         exit 1
     fi
 
+    if [[ -f "${TUIC_CONF_DIR}/tuic.json" ]] && ! grep -q '"token"' "${TUIC_CONF_DIR}/tuic.json"; then
+        yellow "Existing TUIC V5 configuration detected at ${TUIC_CONF_DIR}/tuic.json."
+        echo -e " ${GREEN}1.${PLAIN} Migrate & optimize existing TUIC V5 configuration in place (Recommended)"
+        echo -e " ${GREEN}2.${PLAIN} Fresh install (overwrite existing configuration)"
+        echo -e " ${GREEN}0.${PLAIN} Cancel"
+        echo ""
+        read -rp "Please choose an option [0-2] [1]: " existChoice
+        existChoice=${existChoice:-1}
+        case $existChoice in
+            1 ) migrate_existing_tuic_v5; return 0 ;;
+            2 ) ;;
+            * ) exit 0 ;;
+        esac
+    fi
+
     install_base_deps
     check_ip
 
@@ -695,8 +711,8 @@ inst_tuv5(){
     tune_kernel
     green "Configuring TUIC V5..."
 
-    mkdir -p /etc/tuic /root/tuic
-    cat << EOF > /etc/tuic/tuic.json
+    mkdir -p "${TUIC_CONF_DIR}" "${TUIC_CLIENT_DIR}"
+    cat << EOF > "${TUIC_CONF_DIR}/tuic.json"
 {
     "server": "[::]:$port",
     "users": {
@@ -718,17 +734,45 @@ inst_tuv5(){
     "log_level": "warn"
 }
 EOF
-    chmod 600 /etc/tuic/tuic.json
+    chmod 600 "${TUIC_CONF_DIR}/tuic.json"
 
+    write_v5_client_configs "$port" "$uuid" "$passwd" "$finaldomain" "$snidomain" "$cert_path" "$insecure_flag"
+
+    write_tuic_systemd
+    systemctl daemon-reload
+    systemctl enable tuic
+    systemctl start tuic
+
+    if systemctl is-active --quiet tuic && [[ -f "${TUIC_CONF_DIR}/tuic.json" ]]; then
+        green "TUIC V5 service started successfully."
+    else
+        red "TUIC service failed to start. Run 'systemctl status tuic' and 'journalctl -u tuic -n 20', then retry."
+        exit 1
+    fi
+
+    remind_firewall "$port"
+    [[ ${TUIC_QUIET:-0} -eq 1 ]] || showconf
+}
+
+write_v5_client_configs(){
+    local p="$1"
+    local id="$2"
+    local pw="$3"
+    local fdom="$4"
+    local sni="$5"
+    local certp="$6"
+    local insec="$7"
+
+    mkdir -p "${TUIC_CLIENT_DIR}"
     local client_server
-    client_server=$(format_host_port "$finaldomain" "$port")
+    client_server=$(format_host_port "$fdom" "$p")
 
-    cat << EOF > /root/tuic/tuic-client.json
+    cat << EOF > "${TUIC_CLIENT_DIR}/tuic-client.json"
 {
     "relay": {
         "server": "$client_server",
-        "uuid": "$uuid",
-        "password": "$passwd",
+        "uuid": "$id",
+        "password": "$pw",
         "ip": "$ip",
         "congestion_control": "bbr",
         "udp_relay_mode": "native",
@@ -741,23 +785,23 @@ EOF
     "log_level": "warn"
 }
 EOF
-    cat << EOF > /root/tuic/tuic.txt
+    cat << EOF > "${TUIC_CLIENT_DIR}/tuic.txt"
 Sagernet, Nekobox, and Shadowrocket configuration notes (all items are required):
 {
-    Server address: $finaldomain
-    Server port: $port
-    UUID: $uuid
-    Password: $passwd
-    SNI: $snidomain
+    Server address: $fdom
+    Server port: $p
+    UUID: $id
+    Password: $pw
+    SNI: $sni
     ALPN: h3
     UDP relay: enabled
     UDP relay mode: native
     0-RTT handshake: enabled
     Congestion control: bbr
-    Skip server certificate verification: $( [[ $insecure_flag -eq 1 ]] && echo "enabled" || echo "disabled" )
+    Skip server certificate verification: $( [[ $insec -eq 1 ]] && echo "enabled" || echo "disabled" )
 }
 EOF
-    cat << EOF > /root/tuic/clash-meta.yaml
+    cat << EOF > "${TUIC_CLIENT_DIR}/clash-meta.yaml"
 mixed-port: 7890
 external-controller: 127.0.0.1:9090
 allow-lan: false
@@ -775,11 +819,11 @@ dns:
 
 proxies:
   - name: Misaka-tuicV5
-    server: $finaldomain
-    port: $port
+    server: $fdom
+    port: $p
     type: tuic
-    uuid: $uuid
-    password: $passwd
+    uuid: $id
+    password: $pw
     ip: $ip
     alpn: [h3]
     disable-sni: true
@@ -787,8 +831,8 @@ proxies:
     request-timeout: 8000
     udp-relay-mode: native
     congestion-controller: bbr
-    skip-cert-verify: $( [[ $insecure_flag -eq 1 ]] && echo "true" || echo "false" )
-    sni: $snidomain
+    skip-cert-verify: $( [[ $insec -eq 1 ]] && echo "true" || echo "false" )
+    sni: $sni
 
 proxy-groups:
   - name: Proxy
@@ -802,27 +846,16 @@ rules:
 EOF
 
     {
-        build_v5_urls "$port" "$uuid" "$passwd" "$finaldomain" "$snidomain" "$insecure_flag"
-        echo
-        echo "TLS certificate (PEM):"
-        cat "$cert_path"
-        echo
-    } > /root/tuic/url.txt
+        build_v5_urls "$p" "$id" "$pw" "$fdom" "$sni" "$insec"
+        if [[ -s $certp ]]; then
+            echo
+            echo "TLS certificate (PEM):"
+            cat "$certp"
+            echo
+        fi
+    } > "${TUIC_CLIENT_DIR}/url.txt"
 
-    write_tuic_systemd
-    systemctl daemon-reload
-    systemctl enable tuic
-    systemctl start tuic
-
-    if systemctl is-active --quiet tuic && [[ -f /etc/tuic/tuic.json ]]; then
-        green "TUIC V5 service started successfully."
-    else
-        red "TUIC service failed to start. Run 'systemctl status tuic' and 'journalctl -u tuic -n 20', then retry."
-        exit 1
-    fi
-
-    remind_firewall "$port"
-    showconf
+    chmod 600 "${TUIC_CLIENT_DIR}/tuic-client.json" "${TUIC_CLIENT_DIR}/tuic.txt" "${TUIC_CLIENT_DIR}/clash-meta.yaml" "${TUIC_CLIENT_DIR}/url.txt"
 }
 
 unst_tuv5(){
@@ -836,24 +869,9 @@ unst_tuv5(){
     yellow "Note: System-wide kernel tuning in /etc/sysctl.d/99-tuic-tuning.conf was preserved (remove manually if unwanted)."
 }
 
-tune_existing_tuic_v5(){
-    local srv_json="${TUIC_CONF_DIR}/tuic.json"
-    if [[ ! -f $srv_json ]]; then
-        red "Configuration file $srv_json not found. Install TUIC first."
-        exit 1
-    fi
-
-    tune_kernel
-
-    if [[ $(tuic -v 2>/dev/null) == "0.8.5" ]]; then
-        yellow "TUIC V4 detected; kernel buffers and BBR were applied. Skipping V5-only tuic.json fields."
-        systemctl restart tuic >/dev/null 2>&1 || true
-        return 0
-    fi
-
-    cp -p "$srv_json" "${srv_json}.bak"
-    if command -v python3 >/dev/null 2>&1; then
-        TUIC_SRV_JSON="$srv_json" python3 - << 'PYEOF'
+patch_tuic_v5_server_json(){
+    local srv_json="$1"
+    TUIC_SRV_JSON="$srv_json" python3 - << 'PYEOF'
 import json
 import os
 
@@ -861,6 +879,9 @@ path = os.environ["TUIC_SRV_JSON"]
 with open(path, "r", encoding="utf-8") as f:
     data = json.load(f)
 
+data.setdefault("congestion_control", "bbr")
+data.setdefault("alpn", ["h3"])
+data.setdefault("log_level", "warn")
 data["zero_rtt_handshake"] = True
 data["dual_stack"] = True
 data["udp_relay_ipv6"] = True
@@ -878,25 +899,106 @@ with os.fdopen(fd, "w", encoding="utf-8") as f:
     f.write("\n")
 os.replace(tmp, path)
 PYEOF
+}
+
+detect_existing_cert_meta(){
+    local certp="$1"
+    local fallback_ip="$2"
+    local cn=""
+    if [[ -s $certp ]] && command -v openssl >/dev/null 2>&1; then
+        cn=$(openssl x509 -in "$certp" -noout -subject -nameopt RFC2253 2>/dev/null | sed -nE 's/.*CN=([^,]+).*/\1/p' | head -n 1)
+    fi
+
+    if [[ $certp == "/root/tuic/selfsigned/cert.crt" ]]; then
+        insecure_flag=1
+        finaldomain="$fallback_ip"
+        snidomain="${cn:-$fallback_ip}"
+    elif [[ $certp == "/root/bing/cert.crt" ]]; then
+        insecure_flag=1
+        finaldomain="$fallback_ip"
+        snidomain="www.bing.com"
+    elif [[ $certp == "/root/cert.crt" && -s /root/ca.log ]]; then
+        insecure_flag=0
+        finaldomain=$(tr -d '[:space:]' < /root/ca.log)
+        snidomain="$finaldomain"
     else
-        red "python3 is required to safely patch $srv_json in place."
+        insecure_flag=0
+        finaldomain="${cn:-$fallback_ip}"
+        snidomain="${cn:-$fallback_ip}"
+    fi
+}
+
+migrate_existing_tuic_v5(){
+    local srv_json="${TUIC_CONF_DIR}/tuic.json"
+    if [[ ! -f $srv_json ]]; then
+        red "Configuration file $srv_json not found. Install TUIC first."
         exit 1
     fi
 
-    if [[ -f /etc/systemd/system/tuic.service ]]; then
-        sed -i 's/^LimitNOFILE=infinity$/LimitNOFILE=1048576/' /etc/systemd/system/tuic.service
-        systemctl daemon-reload
+    if ! command -v python3 >/dev/null 2>&1; then
+        red "python3 is required to safely migrate and patch $srv_json in place."
+        exit 1
     fi
 
+    check_ip
+    tune_kernel
+
+    if [[ $(tuic -v 2>/dev/null) == "0.8.5" ]] || grep -q '"token"' "$srv_json"; then
+        yellow "TUIC V4 detected; kernel buffers and BBR were applied. Skipping V5-only tuic.json fields."
+        systemctl restart tuic >/dev/null 2>&1 || true
+        return 0
+    fi
+
+    local meta
+    meta=$(TUIC_SRV_JSON="$srv_json" python3 - << 'PYEOF'
+import json, os
+with open(os.environ["TUIC_SRV_JSON"], "r", encoding="utf-8") as f:
+    d = json.load(f)
+s = d.get("server", "")
+p = s.rsplit(":", 1)[-1] if ":" in s else ""
+u = d.get("users", {})
+uid = next(iter(u.keys()), "")
+pw = u.get(uid, "")
+cert = d.get("certificate", "")
+key = d.get("private_key", "")
+print(f"{p}\t{uid}\t{pw}\t{cert}\t{key}")
+PYEOF
+)
+    local cur_port cur_uuid cur_pass cur_cert cur_key
+    IFS=$'\t' read -r cur_port cur_uuid cur_pass cur_cert cur_key <<< "$meta"
+
+    if [[ -z $cur_port || -z $cur_uuid || -z $cur_pass ]]; then
+        red "Could not parse existing port/users from $srv_json."
+        exit 1
+    fi
+
+    cp -p "$srv_json" "${srv_json}.bak"
+    patch_tuic_v5_server_json "$srv_json"
+    [[ -f $cur_key ]] && chmod 600 "$cur_key"
+
+    detect_existing_cert_meta "$cur_cert" "$ip"
+    write_v5_client_configs "$cur_port" "$cur_uuid" "$cur_pass" "$finaldomain" "$snidomain" "$cur_cert" "$insecure_flag"
+
+    write_tuic_systemd
+    systemctl daemon-reload
+    systemctl enable tuic >/dev/null 2>&1 || true
     systemctl restart tuic
+
     if systemctl is-active --quiet tuic; then
-        green "Kernel and TUIC V5 optimizations applied and service restarted successfully."
+        green "Existing TUIC V5 config migrated and optimized in place (port, users, and TLS certs preserved)."
     else
-        red "TUIC failed to restart with updated settings; restoring backup."
+        red "TUIC failed to restart after migration; restoring backup."
         cp -p "${srv_json}.bak" "$srv_json"
         systemctl restart tuic || true
         exit 1
     fi
+
+    remind_firewall "$cur_port"
+    [[ ${TUIC_QUIET:-0} -eq 1 ]] || showconf
+}
+
+tune_existing_tuic_v5(){
+    migrate_existing_tuic_v5
 }
 
 starttuic(){
@@ -1279,7 +1381,7 @@ menu() {
     echo -e " ${GREEN}5.${PLAIN} Stop, start, or restart TUIC"
     echo -e " ${GREEN}6.${PLAIN} Modify TUIC configuration"
     echo -e " ${GREEN}7.${PLAIN} Show TUIC configuration files"
-    echo -e " ${GREEN}8.${PLAIN} Optimize kernel (BBR + 16MB buffers) & TUIC V5 config"
+    echo -e " ${GREEN}8.${PLAIN} Optimize / migrate existing TUIC V5 & kernel (BBR + 16MB buffers)"
     echo " -------------"
     echo -e " ${GREEN}0.${PLAIN} Exit the script"
     echo ""
@@ -1292,11 +1394,23 @@ menu() {
         5 ) tuicswitch ;;
         6 ) changeconf ;;
         7 ) showconf ;;
-        8 ) tune_existing_tuic_v5 ;;
+        8 ) migrate_existing_tuic_v5 ;;
         * ) exit 1 ;;
     esac
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
-    menu
+    run_migrate=0
+    for arg in "$@"; do
+        case "$arg" in
+            --migrate | --tune ) run_migrate=1 ;;
+            --quiet | -q ) TUIC_QUIET=1 ;;
+        esac
+    done
+    if [[ $run_migrate -eq 1 ]]; then
+        init_env
+        migrate_existing_tuic_v5
+    else
+        menu
+    fi
 fi
