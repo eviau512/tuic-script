@@ -219,6 +219,17 @@ tune_kernel(){
     } > /etc/sysctl.d/99-tuic-tuning.conf
 
     sysctl -p /etc/sysctl.d/99-tuic-tuning.conf >/dev/null 2>&1 || true
+
+    if command -v tc >/dev/null 2>&1; then
+        local default_iface=""
+        default_iface=$(ip -4 route show default 2>/dev/null | awk '/default/ {for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+        if [[ -z $default_iface ]]; then
+            default_iface=$(ip -6 route show default 2>/dev/null | awk '/default/ {for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+        fi
+        if [[ -n $default_iface ]]; then
+            tc qdisc replace dev "$default_iface" root fq >/dev/null 2>&1 || true
+        fi
+    fi
 }
 
 download_tuic_core(){
